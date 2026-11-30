@@ -7,11 +7,12 @@
 
 ```bash
 cd airymaxhub/ecosystem/examples/hello-agent
-python3 main.py
+AIRY_ALLOW_MOCK_LLM=1 python3 main.py
 ```
 
-无需任何配置即可跑通：未检测到 API key 时自动启用 `MockLLMClient`（离线模式），
-设置 `OPENAI_API_KEY`（及可选 `OPENAI_BASE_URL`）即切换真实 LLM。
+无厂商 key 时默认显式失败（`LLMConfigError`）；仅显式设置
+`AIRY_ALLOW_MOCK_LLM=1` 才启用 `MockLLMClient`（离线模式，响应带 `mock`
+标记）。设置 `OPENAI_API_KEY`（及可选 `OPENAI_BASE_URL`）即切换真实 LLM。
 
 ## 可选：接入 agentrt 系统调用
 
