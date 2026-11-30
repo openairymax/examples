@@ -1,5 +1,6 @@
 {
-  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://airymax.dev/schemas/markets/agent-package-metadata-1.0.0.json",
   "title": "Agent Package Metadata Schema",
   "description": "Schema for validating Agent distributable package metadata in the Airymax marketplace. This schema governs only the distribution/install layer (entry point, config schema, dependencies, resources). The runtime capability contract of an Agent (agent_id, role, capabilities with input/output schema, models, required_permissions, cost_profile, trust_metrics) is governed by the authoritative Airymax Agent Contract schema: ecosystem/agents/shared/contracts/agent.schema.json (v1.0.0).",
   "type": "object",
