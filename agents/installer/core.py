@@ -17,7 +17,13 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
+import tarfile
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -323,6 +329,85 @@ class AgentInstaller:
         )
         return result
 
+    async def install_from_url(
+        self,
+        url: str,
+        force: bool = False,
+        validate_only: bool = False,
+    ) -> InstallationResult:
+        """Install an agent from an HTTP(S) URL.
+
+        The URL may point directly at a JSON contract, or at a .zip/.tar(.gz)
+        package containing a JSON contract.  The fetched contract is installed
+        through the same local-file path used by ``install_from_file``.
+        """
+        result = InstallationResult()
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            result.errors.append(f"Unsupported URL scheme: {parsed.scheme or '(none)'}")
+            return result
+
+        workdir = Path(tempfile.mkdtemp(prefix="airy-agent-url-"))
+        try:
+            download = workdir / "download"
+            try:
+                with urllib.request.urlopen(url, timeout=30) as resp, open(download, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                result.errors.append(f"Failed to download {url}: {e}")
+                return result
+
+            suffix = Path(parsed.path).suffix.lower()
+            if suffix == ".json" or _read_contract_json(download) is not None:
+                contract_path = download
+            else:
+                contract_path = _extract_contract_from_archive(download, workdir)
+            if contract_path is None:
+                result.errors.append(f"No JSON agent contract found at {url}")
+                return result
+            return await self.install_from_file(
+                str(contract_path), force=force, validate_only=validate_only
+            )
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    async def install_from_git(
+        self,
+        repo_url: str,
+        force: bool = False,
+        validate_only: bool = False,
+    ) -> InstallationResult:
+        """Install an agent from a git repository.
+
+        Clones the repository (shallow) into a temporary directory, locates the
+        agent contract JSON, then installs it through ``install_from_file``.
+        """
+        result = InstallationResult()
+        workdir = Path(tempfile.mkdtemp(prefix="airy-agent-git-"))
+        repo_dir = workdir / "repo"
+        try:
+            try:
+                subprocess.run(
+                    ["git", "clone", "--depth", "1", repo_url, str(repo_dir)],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=300,
+                )
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+                result.errors.append(f"Failed to clone {repo_url}: {e}")
+                return result
+
+            contract_path = _find_contract_file(repo_dir)
+            if contract_path is None:
+                result.errors.append(f"No JSON agent contract found in {repo_url}")
+                return result
+            return await self.install_from_file(
+                str(contract_path), force=force, validate_only=validate_only
+            )
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
     async def uninstall(
         self,
         agent_id: str,
@@ -464,6 +549,73 @@ class AgentInstaller:
         return agent_id
 
 
+_CONTRACT_NAMES = ("agent.json", "contract.json", "manifest.json")
+
+
+def _read_contract_json(path: Path) -> Optional[Dict[str, Any]]:
+    """Read a JSON object that carries an agent_id, else return None."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if isinstance(data, dict) and data.get("agent_id"):
+        return data
+    return None
+
+
+def _find_contract_file(root: Path) -> Optional[Path]:
+    """Locate an agent contract JSON at the repository root or one level down."""
+    for name in _CONTRACT_NAMES:
+        candidate = root / name
+        if candidate.is_file() and _read_contract_json(candidate) is not None:
+            return candidate
+    for candidate in sorted(root.glob("*.json")) + sorted(root.glob("*/*.json")):
+        if _read_contract_json(candidate) is not None:
+            return candidate
+    return None
+
+
+def _extract_contract_from_archive(archive: Path, workdir: Path) -> Optional[Path]:
+    """Extract the first agent contract JSON from a zip/tar without unpacking
+    the archive (avoids path-traversal risks)."""
+    try:
+        if zipfile.is_zipfile(archive):
+            with zipfile.ZipFile(archive) as zf:
+                for name in zf.namelist():
+                    if not name.lower().endswith(".json"):
+                        continue
+                    raw = zf.read(name)
+                    try:
+                        data = json.loads(raw)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if isinstance(data, dict) and data.get("agent_id"):
+                        out = workdir / "contract.json"
+                        out.write_bytes(raw)
+                        return out
+        elif tarfile.is_tarfile(archive):
+            with tarfile.open(archive) as tf:
+                for member in tf.getmembers():
+                    if not member.isfile() or not member.name.lower().endswith(".json"):
+                        continue
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    raw = extracted.read()
+                    try:
+                        data = json.loads(raw)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if isinstance(data, dict) and data.get("agent_id"):
+                        out = workdir / "contract.json"
+                        out.write_bytes(raw)
+                        return out
+    except (OSError, tarfile.TarError, zipfile.BadZipFile):
+        return None
+    return None
+
+
 async def install_agent(
     source: str,
     source_type: Optional[InstallationSource] = None,
@@ -487,12 +639,20 @@ async def install_agent(
         if source_type is None:
             source_type = _detect_source_type(source)
 
-        if source_type == InstallationSource.REGISTRY:
+        if source_type == InstallationSource.MARKET_REGISTRY:
             return await installer.install_from_registry(
                 source, force=force, validate_only=validate_only
             )
         elif source_type == InstallationSource.LOCAL_FILE:
             return await installer.install_from_file(
+                source, force=force, validate_only=validate_only
+            )
+        elif source_type == InstallationSource.URL:
+            return await installer.install_from_url(
+                source, force=force, validate_only=validate_only
+            )
+        elif source_type == InstallationSource.GIT_REPO:
+            return await installer.install_from_git(
                 source, force=force, validate_only=validate_only
             )
         else:
@@ -503,13 +663,24 @@ async def install_agent(
 
 def _detect_source_type(source: str) -> InstallationSource:
     """Auto-detect the installation source type."""
-    # Check if it's a file path
-    if source.endswith(('.json', '.yaml', '.yml')):
-        return InstallationSource.LOCAL_FILE
-    # Check if it's a URL
-    if source.startswith(('http://', 'https://', 'git://', 'git+https://')):
-        if 'github.com' in source or 'gitlab.com' in source:
+    lower = source.lower()
+    # Git transports and SSH-style repository addresses
+    if lower.startswith(("git://", "git+https://", "ssh://", "git@")):
+        return InstallationSource.GIT_REPO
+    # HTTP(S): repository hosts are git sources, everything else is a URL
+    if lower.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlparse(source)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.lower()
+        if path.endswith(".git"):
+            return InstallationSource.GIT_REPO
+        if host.startswith("raw."):
+            return InstallationSource.URL
+        if host in ("github.com", "www.github.com", "gitlab.com", "www.gitlab.com", "gitee.com"):
             return InstallationSource.GIT_REPO
         return InstallationSource.URL
+    # Check if it's a file path
+    if lower.endswith(('.json', '.yaml', '.yml')):
+        return InstallationSource.LOCAL_FILE
     # Default to registry lookup
     return InstallationSource.MARKET_REGISTRY
