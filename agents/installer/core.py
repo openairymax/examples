@@ -339,18 +339,23 @@ class AgentInstaller:
         Returns:
             True if successfully uninstalled.
         """
+        self._ensure_client()
+        try:
+            removed = self._market_client.uninstall_agent(agent_id)
+        except MarketError:
+            return False
+        if not removed:
+            return False
+
         agent_dir = self._install_root / agent_id
         if version:
             agent_dir = agent_dir / version
 
         if not agent_dir.exists():
-            return False
+            return True
 
         try:
-            if version:
-                shutil.rmtree(agent_dir)
-            else:
-                shutil.rmtree(self._install_root / agent_id)
+            shutil.rmtree(agent_dir)
             return True
         except OSError:
             return False
