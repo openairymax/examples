@@ -27,9 +27,12 @@ from enum import Enum
 try:
     import jsonschema
     from jsonschema import Draft7Validator, ValidationError
+    _HAS_JSONSCHEMA = True
 except ImportError:
-    print("Error: jsonschema package is required. Install with: pip install jsonschema")
-    sys.exit(1)
+    jsonschema = None
+    Draft7Validator = None
+    ValidationError = Exception
+    _HAS_JSONSCHEMA = False
 
 
 class ValidationSeverity(Enum):
@@ -112,6 +115,11 @@ class AgentContractValidator:
             schema_path: Path to the JSON schema file. If None, uses default
                         schema in the same directory.
         """
+        if not _HAS_JSONSCHEMA:
+            raise RuntimeError(
+                "jsonschema package is required for contract validation; "
+                "install with: pip install jsonschema"
+            )
         if schema_path is None:
             # Use default schema in the same directory
             schema_path = Path(__file__).parent / "schema.json"
