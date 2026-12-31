@@ -31,6 +31,7 @@ from ...client import (
     MarketConnectionError,
     MarketError,
 )
+from .path_safety import agent_path, valid_version
 
 
 class InstallationSource(Enum):
@@ -161,6 +162,12 @@ class AgentInstaller:
         # Step 1: Resolve agent_id (strip prefix if needed)
         self._add_step(result, "resolve", "started")
         resolved_id = self._resolve_agent_id(agent_id)
+        try:
+            agent_path(self._install_root, resolved_id)
+        except ValueError as e:
+            result.errors.append(str(e))
+            result.success = False
+            return result
         self._add_step(result, "resolve", "completed",
                        f"Resolved '{agent_id}' → '{resolved_id}'")
 
@@ -211,10 +218,11 @@ class AgentInstaller:
 
         # Step 5: Install via market_d
         self._add_step(result, "install", "started")
+        effective_version = agent_info.version if version == "latest" else version
         try:
             install_req = InstallRequest(
                 id=resolved_id,
-                version=version,
+                version=effective_version,
                 force_update=force,
                 install_path=str(self._install_root),
             )
@@ -230,7 +238,7 @@ class AgentInstaller:
                            f"Installed v{market_result.installed_version}")
             result.success = True
             result.agent_id = resolved_id
-            result.version = market_result.installed_version or version
+            result.version = market_result.installed_version or effective_version
             result.install_path = market_result.install_path or str(
                 self._install_root / resolved_id
             )
@@ -283,6 +291,16 @@ class AgentInstaller:
 
         result.agent_id = agent_id
         result.version = contract.get("version", "0.0.0")
+        try:
+            agent_path(self._install_root, agent_id)
+        except ValueError as e:
+            result.errors.append(str(e))
+            result.success = False
+            return result
+        if not valid_version(result.version):
+            result.errors.append(f"invalid concrete version: {result.version!r}")
+            result.success = False
+            return result
 
         # Validate contract
         from ..contracts.validator import (
@@ -339,18 +357,16 @@ class AgentInstaller:
         Returns:
             True if successfully uninstalled.
         """
-        agent_dir = self._install_root / agent_id
-        if version:
-            agent_dir = agent_dir / version
+        try:
+            agent_dir = agent_path(self._install_root, agent_id, version)
+        except ValueError:
+            return False
 
         if not agent_dir.exists():
             return False
 
         try:
-            if version:
-                shutil.rmtree(agent_dir)
-            else:
-                shutil.rmtree(self._install_root / agent_id)
+            shutil.rmtree(agent_dir)
             return True
         except OSError:
             return False
@@ -418,13 +434,18 @@ class AgentInstaller:
         Returns:
             Dict with agent metadata, or None if not found.
         """
-        agent_dir = self._install_root / agent_id
+        try:
+            agent_dir = agent_path(self._install_root, agent_id, version)
+        except ValueError:
+            return None
 
-        if version:
-            agent_dir = agent_dir / version
-        elif agent_dir.exists():
+        if version is None and agent_dir.exists():
             versions = sorted(
-                [d for d in agent_dir.iterdir() if d.is_dir()],
+                (
+                    d
+                    for d in agent_dir.iterdir()
+                    if d.is_dir() and not d.is_symlink() and valid_version(d.name)
+                ),
                 reverse=True,
             )
             if versions:
